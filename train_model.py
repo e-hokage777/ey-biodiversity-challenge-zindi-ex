@@ -102,7 +102,7 @@ def haversine_km(lat1, lon1, lat2, lon2):
 
 
 def build_climate_cache() -> pd.DataFrame:
-    cache_path = OUTPUT_DIR / "climate_grid_features.pkl"
+    cache_path = OUTPUT_DIR / "climate_grid_features_v2.pkl"
     if cache_path.exists():
         return pd.read_pickle(cache_path)
 
@@ -122,14 +122,82 @@ def build_climate_cache() -> pd.DataFrame:
     pieces.append(base_agg)
 
     for season in range(4):
-        part = climate.loc[climate["season"] == season].groupby(["lat", "lon"], sort=False)[CLIMATE_VARS].mean()
-        part.columns = [f"{c}_season{season}_mean" for c in part.columns]
+        part = climate.loc[climate["season"] == season].groupby(["lat", "lon"], sort=False)[CLIMATE_VARS].agg(
+            ["mean", "std", "min", "max"]
+        )
+        part.columns = [f"{var}_season{season}_{stat}" for var, stat in part.columns]
         pieces.append(part)
 
     for month in sorted(climate["month"].unique()):
-        part = climate.loc[climate["month"] == month].groupby(["lat", "lon"], sort=False)[CLIMATE_VARS].mean()
-        part.columns = [f"{c}_m{int(month):02d}_mean" for c in part.columns]
+        part = climate.loc[climate["month"] == month].groupby(["lat", "lon"], sort=False)[CLIMATE_VARS].agg(
+            ["mean", "std", "min", "max"]
+        )
+        part.columns = [f"{var}_m{int(month):02d}_{stat}" for var, stat in part.columns]
         pieces.append(part)
+
+    for year in sorted(climate["year"].unique()):
+        part = climate.loc[climate["year"] == year].groupby(["lat", "lon"], sort=False)[CLIMATE_VARS].agg(
+            ["mean", "std", "min", "max"]
+        )
+        part.columns = [f"{var}_y{int(year)}_{stat}" for var, stat in part.columns]
+        pieces.append(part)
+
+    warm_months = [10, 11, 12, 1, 2, 3]
+    cool_months = [4, 5, 6, 7, 8, 9]
+    for name, months in [("warm", warm_months), ("cool", cool_months)]:
+        part = climate.loc[climate["month"].isin(months)].groupby(["lat", "lon"], sort=False)[CLIMATE_VARS].agg(
+            ["mean", "std", "min", "max"]
+        )
+        part.columns = [f"{var}_{name}_{stat}" for var, stat in part.columns]
+        pieces.append(part)
+
+    # Rolling summaries preserve short-term climate context without keeping all
+    # monthly rows. They are calculated per grid cell on the chronological series.
+    climate = climate.sort_values(["lat", "lon", "time"])
+    indexed = climate.set_index(["lat", "lon", "time"])
+    for window in [3, 6, 12]:
+        rolled = (
+            indexed.groupby(level=[0, 1])[CLIMATE_VARS]
+            .rolling(window=window, min_periods=2)
+            .mean()
+            .groupby(level=[0, 1])
+            .agg(["mean", "std", "min", "max"])
+        )
+        rolled.columns = [f"{var}_roll{window}_{stat}" for var, stat in rolled.columns]
+        pieces.append(rolled)
+
+    # Simple temporal shape features: first/last year shift and average monthly
+    # slope. These help tree models separate stable habitat from changing climate.
+    year_means = climate.groupby(["lat", "lon", "year"], sort=False)[CLIMATE_VARS].mean().unstack("year")
+    years = sorted(climate["year"].unique())
+    if len(years) >= 2:
+        year_delta = pd.DataFrame(index=year_means.index)
+        for var in CLIMATE_VARS:
+            year_delta[f"{var}_year_delta"] = year_means[(var, years[-1])] - year_means[(var, years[0])]
+        pieces.append(year_delta)
+
+    month_num = (climate["year"].astype("int16") - climate["year"].min()) * 12 + climate["month"].astype("int8")
+    climate["month_num"] = month_num.astype("float32")
+    t_centered = climate["month_num"] - climate["month_num"].mean()
+    t_var = float((t_centered**2).mean())
+    slope_df = pd.DataFrame(index=base_agg.index)
+    for var in CLIMATE_VARS:
+        climate[f"{var}_tx"] = climate[var] * t_centered
+        cov = climate.groupby(["lat", "lon"], sort=False)[f"{var}_tx"].mean()
+        slope_df[f"{var}_slope"] = cov / t_var
+    pieces.append(slope_df)
+
+    # Derived biologically meaningful climate dynamics.
+    derived = pd.DataFrame(index=base_agg.index)
+    grouped = climate.groupby(["lat", "lon"], sort=False)
+    derived["temp_range_mean"] = grouped.apply(lambda g: (g["tmax"] - g["tmin"]).mean(), include_groups=False)
+    derived["temp_range_max"] = grouped.apply(lambda g: (g["tmax"] - g["tmin"]).max(), include_groups=False)
+    derived["water_balance_mean"] = grouped.apply(lambda g: (g["ppt"] - g["pet"]).mean(), include_groups=False)
+    derived["water_balance_min"] = grouped.apply(lambda g: (g["ppt"] - g["pet"]).min(), include_groups=False)
+    derived["dry_months_mean"] = grouped.apply(lambda g: (g["ppt"] < g["pet"]).mean(), include_groups=False)
+    derived["hot_months_mean"] = grouped.apply(lambda g: (g["tmax"] >= 30).mean(), include_groups=False)
+    derived["cold_months_mean"] = grouped.apply(lambda g: (g["tmin"] <= 5).mean(), include_groups=False)
+    pieces.append(derived)
 
     last = climate.loc[climate["time"] == climate["time"].max()].set_index(["lat", "lon"])[CLIMATE_VARS]
     last.columns = [f"{c}_last" for c in last.columns]
